@@ -1,5 +1,5 @@
 # main.py — Realtime Seat System 카메라 최종 코드 (OpenMV Cam RT1062)
-# YOLO LC로 사람을 찾고, 좌석 영역과 30% 이상 겹치면 사용 중으로 판정
+# YOLO LC로 사람을 찾고, 사람 박스의 '중심점'에서 가장 가까운 좌석을 사용 중으로 판정
 # UNO Q에서 같은 TCP 연결로 SLEEP/WAKE를 받는다.
 # 절전 중 UNO Q: SLEEPING 0000, 웹 서버: 기존 0000 보고.
 import csi
@@ -54,8 +54,9 @@ SEATS = [
     (200, 60, 50, 50),    # 좌석 4 (뒤쪽 오른쪽)
 ]
 
-DETECT_TH = 0.4
+DETECT_TH = 0.3
 OVERLAP_TH = 0.3
+SEAT_DIST_TH = 60       # 사람 박스 중심이 좌석 중심에서 이 거리(픽셀) 안에 있어야 그 좌석에 앉은 것으로 봄
 HOLD_MS = 1500
 LEAVE_HOLD_MS = 20000   # 사용 중 -> 빈자리는 20초 동안 계속 비어 있어야 바뀜
 
@@ -528,13 +529,17 @@ while True:
         for rect, score in dets:
             people.append((tuple(int(v) for v in rect), score))
 
-    # 2) 사람마다 가장 많이 겹치는 좌석 하나에만 배정
+    # 2) 사람마다 "박스 중심"에서 가장 가까운 좌석 하나에만 배정
+    #    (박스가 커서 좌석 2개를 덮어도 중심점 기준이라 한 좌석만 잡힘)
     best = [0.0] * n
     for rect, score in people:
-        ratios = [overlap_ratio(s, rect) for s in SEATS]
-        k = max(range(n), key=lambda j: ratios[j])
-        if ratios[k] > best[k]:
-            best[k] = ratios[k]
+        cx = rect[0] + rect[2] // 2
+        cy = rect[1] + rect[3] // 2
+        dists = [((cx - (sx + sw // 2)) ** 2 + (cy - (sy + sh // 2)) ** 2) ** 0.5
+                 for sx, sy, sw, sh in SEATS]
+        k = min(range(n), key=lambda j: dists[j])
+        if dists[k] <= SEAT_DIST_TH:
+            best[k] = 1.0
 
     # 3) 좌석 상태 확정
     #    - 빈자리 -> 사용 중: HOLD_MS(1.5초) 동안 계속 사람이 보이면
@@ -590,6 +595,9 @@ while True:
         for rect, score in people:
             img.draw_rectangle(rect, color=BLUE, thickness=1)
             put_text(img, rect[0] + 2, rect[1] + 2, "%.2f" % score, BLUE)
+            # 박스 중심점 (이 점이 들어간 좌석으로 판정)
+            img.draw_rectangle((rect[0] + rect[2] // 2 - 2, rect[1] + rect[3] // 2 - 2, 5, 5),
+                               color=BLUE, fill=True)
 
     for i, roi in enumerate(SEATS):
         x, y, w, h = roi
