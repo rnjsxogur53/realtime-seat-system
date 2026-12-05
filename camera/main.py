@@ -1,5 +1,9 @@
-# main.py — Realtime Seat System 카메라 최종 코드 (OpenMV Cam RT1062)
-# YOLO LC로 사람을 찾고, 사람 박스의 '중심점'에서 가장 가까운 좌석을 사용 중으로 판정
+# main.py — OpenMV 카메라 최종 코드 (머리 감지 버전)
+# 감지 모델을 YOLO LC(사람 전체) -> YOLOv8n 머리 감지로 교체 (이전 버전: experiments/main_yolo_lc_old.py)
+#   - 비밀값(Wi-Fi, UNO Q IP, 서버 주소, 페어링 코드)은 config_private.py에서 불러옴
+#   - 모델 파일 head_v8n_160.tflite를 카메라 드라이브 루트에 복사해야 함
+#   - 추론 약 1.8초/장 (0.56fps, 09_head_detect_v8n.py로 측정) -> HOLD_MS 1000 (사진 2장 연속 확인)
+#   - 머리 박스 중심 -> 가장 가까운 좌석 중심 (SEAT_DIST_TH 이내)
 # UNO Q에서 같은 TCP 연결로 SLEEP/WAKE를 받는다.
 # 절전 중 UNO Q: SLEEPING 0000, 웹 서버: 기존 0000 보고.
 import csi
@@ -11,7 +15,7 @@ import socket
 import select
 import machine
 import ubinascii
-from ml.postprocessing.darknet import YoloLC
+from ml.postprocessing.ultralytics import YoloV8
 
 try:
     import requests
@@ -25,8 +29,9 @@ SLEEP_POLL_MS = 200          # 절전 중 TCP 명령 확인 사이의 대기
 TCP_RETRY_MS = 1000          # UNO Q TCP 재연결 간격
 CAMERA_WARMUP_MS = 2000      # 부팅 및 센서 복귀 후 영상 안정화
 
-# ================= 네트워크 설정 =================
-# 비밀값(Wi-Fi, UNO Q IP, 서버 주소, 페어링 코드)은 config_private.py에서 불러옴 (깃허브에 올리지 않음)
+# ================= 네트워크 설정 (여기만 바꾸면 돼) =================
+# 비밀값은 config_private.py에 따로 저장 (깃허브에 올리지 않음)
+# config_private.example.py를 복사해서 config_private.py로 만들고 값을 채워줘
 from config_private import WIFI_SSID, WIFI_PASSWORD, UNOQ_IP, API_BASE, PAIRING_CODE
 
 SEND_TO_UNOQ = True          # UNO Q 연결할 때 True로
@@ -48,16 +53,16 @@ WIFI_RETRY_MS = 10000         # Wi-Fi 끊겼을 때 재연결 시도 간격
 
 # ================= 좌석 / 판정 설정 =================
 SEATS = [
-    (50, 150, 50, 50),    # 좌석 1 (앞쪽 왼쪽)
-    (200, 150, 50, 50),   # 좌석 2 (앞쪽 오른쪽)
-    (50, 60, 50, 50),     # 좌석 3 (뒤쪽 왼쪽)
-    (200, 60, 50, 50),    # 좌석 4 (뒤쪽 오른쪽)
+    (30, 150, 60, 60),    # 좌석 1 (앞쪽 왼쪽)
+    (220, 150, 60, 60),   # 좌석 2 (앞쪽 오른쪽)
+    (50, 50, 60, 60),     # 좌석 3 (뒤쪽 왼쪽)
+    (200, 50, 60, 60),    # 좌석 4 (뒤쪽 오른쪽)
 ]
 
 DETECT_TH = 0.3
 OVERLAP_TH = 0.3
-SEAT_DIST_TH = 60       # 사람 박스 중심이 좌석 중심에서 이 거리(픽셀) 안에 있어야 그 좌석에 앉은 것으로 봄
-HOLD_MS = 1500
+SEAT_DIST_TH = 60       # 머리 박스 중심이 좌석 중심에서 이 거리(픽셀) 안에 있어야 그 좌석에 앉은 것으로 봄
+HOLD_MS = 1000          # 모델이 느려서(약 1.8초/장) 사진 2장 연속으로 보이면 착석
 LEAVE_HOLD_MS = 20000   # 사용 중 -> 빈자리는 20초 동안 계속 비어 있어야 바뀜
 
 SHOW_PERSON = True
@@ -438,12 +443,13 @@ if SEND_TO_SERVER and len(SEAT_NUMBERS) != len(SEATS):
     SEND_TO_SERVER = False
 
 # ================= AI 모델 =================
-model = ml.Model("/rom/yolo_lc_192.tflite", postprocess=YoloLC(threshold=DETECT_TH))
-labels = list(model.labels)
-print("라벨:", labels)
-PERSON_IDS = [i for i, nm in enumerate(labels) if "person" in nm.lower()]
-if not PERSON_IDS:
-    PERSON_IDS = list(range(len(labels)))
+MODEL_PATH = "head_v8n_160.tflite"   # 카메라 드라이브 루트에 복사한 머리 감지 모델
+LOAD_TO_FB = False                   # 메모리 부족(MemoryError) 나면 True로
+model = ml.Model(MODEL_PATH, load_to_fb=LOAD_TO_FB,
+                 postprocess=YoloV8(threshold=DETECT_TH, nms_threshold=0.4, nms_sigma=0.5))
+print("모델 로드:", MODEL_PATH)
+# 머리 1종류만 있는 모델이라 0번 = 머리 (라벨 정보가 없을 수 있어서 고정)
+PERSON_IDS = [0]
 
 # ================= 카메라 =================
 cam = csi.CSI()
@@ -521,7 +527,7 @@ while True:
     img = cam.snapshot()
     now = time.ticks_ms()
 
-    # 1) 사람 찾기
+    # 1) 머리 찾기 (변수 이름은 기존 코드와 맞추려고 people 그대로 사용)
     people = []
     for cls, dets in enumerate(model.predict([img])):
         if cls not in PERSON_IDS:
@@ -529,8 +535,7 @@ while True:
         for rect, score in dets:
             people.append((tuple(int(v) for v in rect), score))
 
-    # 2) 사람마다 "박스 중심"에서 가장 가까운 좌석 하나에만 배정
-    #    (박스가 커서 좌석 2개를 덮어도 중심점 기준이라 한 좌석만 잡힘)
+    # 2) 머리마다 "박스 중심"에서 가장 가까운 좌석 하나에만 배정
     best = [0.0] * n
     for rect, score in people:
         cx = rect[0] + rect[2] // 2
@@ -542,7 +547,7 @@ while True:
             best[k] = 1.0
 
     # 3) 좌석 상태 확정
-    #    - 빈자리 -> 사용 중: HOLD_MS(1.5초) 동안 계속 사람이 보이면
+    #    - 빈자리 -> 사용 중: HOLD_MS(1초, 실제로는 사진 2장) 동안 계속 사람이 보이면
     #    - 사용 중 -> 빈자리: LEAVE_HOLD_MS(20초) 동안 계속 비어 있으면 (화장실 등 잠깐 자리 비움 대비)
     for i in range(n):
         c = 1 if best[i] >= OVERLAP_TH else 0
@@ -595,7 +600,7 @@ while True:
         for rect, score in people:
             img.draw_rectangle(rect, color=BLUE, thickness=1)
             put_text(img, rect[0] + 2, rect[1] + 2, "%.2f" % score, BLUE)
-            # 박스 중심점 (이 점이 들어간 좌석으로 판정)
+            # 머리 중심점 (이 점에서 가장 가까운 좌석으로 판정)
             img.draw_rectangle((rect[0] + rect[2] // 2 - 2, rect[1] + rect[3] // 2 - 2, 5, 5),
                                color=BLUE, fill=True)
 
@@ -613,7 +618,7 @@ while True:
 
     if DEBUG and time.ticks_diff(now, last_print) >= 1000:
         last_print = now
-        print("사람 %d명" % len(people),
+        print("머리 %d명" % len(people),
               "결과:", values, "seq:", sequence, "fps: %.1f" % clock.fps())
 
     gc.collect()
